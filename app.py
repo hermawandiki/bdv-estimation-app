@@ -5,6 +5,152 @@ import math
 import pandas as pd
 from flask import Flask, render_template_string, request, jsonify
 
+import numpy as np
+from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.cluster import KMeans
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import StandardScaler
+
+# [5] MODEL DECLARATION
+
+# Radial Basis Function Neural Network (RBFNN)
+class RBFNNRegressor(BaseEstimator, RegressorMixin):
+    def __init__(self, n_centers=20, gamma=1.0, alpha=1e-3, random_state=42):
+        self.n_centers = n_centers
+        self.gamma = gamma
+        self.alpha = alpha
+        self.random_state = random_state
+
+    def _rbf(self, X):
+        d2 = ((X[:, None, :] - self.centers_[None, :, :]) ** 2).sum(axis=2)
+        return np.exp(-self.gamma * d2)
+
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        k = min(int(self.n_centers), len(X))
+        self.kmeans_ = KMeans(n_clusters=k, random_state=self.random_state, n_init=10)
+        self.centers_ = self.kmeans_.fit(X).cluster_centers_
+        H = self._rbf(X)
+        self.output_ = Ridge(alpha=self.alpha).fit(H, y)
+        return self
+
+    def predict(self, X):
+        return self.output_.predict(self._rbf(np.asarray(X, dtype=float)))
+
+# Generalized Regression Neural Network (GRNN)
+class GRNNRegressor(BaseEstimator, RegressorMixin):
+    def __init__(self, sigma=0.5):
+        self.sigma = sigma
+
+    def fit(self, X, y):
+        self.X_train_ = np.asarray(X, dtype=float)
+        self.y_train_ = np.asarray(y, dtype=float)
+        return self
+
+    def predict(self, X):
+        X = np.asarray(X, dtype=float)
+        d2 = ((X[:, None, :] - self.X_train_[None, :, :]) ** 2).sum(axis=2)
+        w = np.exp(-d2 / (2.0 * self.sigma ** 2))
+        denominator = w.sum(axis=1)
+        denominator = np.maximum(denominator, 1e-12)
+        return (w @ self.y_train_) / denominator
+
+# Extreme Learning Machine (ELM)
+class ELMRegressor(BaseEstimator, RegressorMixin):
+    def __init__(self, n_hidden=100, alpha=1e-3, random_state=42):
+        self.n_hidden = n_hidden
+        self.alpha = alpha
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        rng = np.random.default_rng(self.random_state)
+        self.W_ = rng.normal(0, 1, size=(X.shape[1], self.n_hidden))
+        self.b_ = rng.normal(0, 1, size=(self.n_hidden,))
+        H = np.tanh(X @ self.W_ + self.b_)
+        self.output_ = Ridge(alpha=self.alpha).fit(H, y)
+        return self
+
+    def predict(self, X):
+        X = np.asarray(X, dtype=float)
+        H = np.tanh(X @ self.W_ + self.b_)
+        return self.output_.predict(H)
+
+# Deep Neural Network (DNN) & Cascade-Forward Neural Network (CFNN)
+class KerasTabularRegressor(BaseEstimator, RegressorMixin):
+    def __init__(self, architecture="dnn", epochs=150, batch_size=32,
+                 learning_rate=0.001, patience=15, random_state=42, verbose=0):
+        self.architecture = architecture
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.learning_rate = learning_rate
+        self.patience = patience
+        self.random_state = random_state
+        self.verbose = verbose
+
+    def fit(self, X, y):
+        import tensorflow as tf
+        from tensorflow import keras
+        from tensorflow.keras import layers
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(self.random_state)
+
+        X = np.asarray(X, dtype=np.float32)
+        y = np.asarray(y, dtype=np.float32).reshape(-1, 1)
+
+        self.x_scaler_ = StandardScaler()
+        self.y_scaler_ = StandardScaler()
+        Xs = self.x_scaler_.fit_transform(X).astype(np.float32)
+        ys = self.y_scaler_.fit_transform(y).astype(np.float32)
+
+        inp = keras.Input(shape=(Xs.shape[1],), name="input")
+        if self.architecture == "dnn":
+            x = layers.Dense(64, activation="leaky_relu")(inp)
+            x = layers.Dense(32, activation="leaky_relu")(x)
+            x = layers.Dense(16, activation="leaky_relu")(x)
+        elif self.architecture == "cfnn":
+            h1 = layers.Dense(32, activation="leaky_relu")(inp)
+            c1 = layers.Concatenate()([inp, h1])
+            h2 = layers.Dense(16, activation="leaky_relu")(c1)
+            c2 = layers.Concatenate()([inp, h1, h2])
+            x = layers.Dense(8, activation="leaky_relu")(c2)
+        else:
+            raise ValueError("architecture harus 'dnn' atau 'cfnn'.")
+
+        out = layers.Dense(1, activation="linear")(x)
+        self.model_ = keras.Model(inputs=inp, outputs=out)
+        self.model_.compile(
+            optimizer=keras.optimizers.Adam(learning_rate=self.learning_rate),
+            loss="mse"
+        )
+        early_stop = keras.callbacks.EarlyStopping(
+            monitor="val_loss", patience=self.patience,
+            restore_best_weights=True
+        )
+        self.model_.fit(
+            Xs, ys, epochs=self.epochs, batch_size=self.batch_size,
+            validation_split=0.15, callbacks=[early_stop],
+            verbose=self.verbose, shuffle=True
+        )
+        return self
+
+    def predict(self, X):
+        X = np.asarray(X, dtype=np.float32)
+        Xs = self.x_scaler_.transform(X).astype(np.float32)
+        pred_scaled = self.model_.predict(Xs, verbose=0)
+        return self.y_scaler_.inverse_transform(pred_scaled).ravel()
+
+
+class ModelUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        custom = {c.__name__: c for c in (GRNNRegressor, RBFNNRegressor, ELMRegressor, KerasTabularRegressor)}
+        if module == "__main__" and name in custom:
+            return custom[name]
+        return super().find_class(module, name)
+
+
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -51,12 +197,16 @@ def pick_model(obj):
 
 
 # Muat semua model saat start. File yang hilang/rusak dicatat, bukan mematikan app.
+MODEL_FEATURES = {}
 MODELS = {}
 LOAD_ERRORS = {}
 for code, (label, filename) in OILS.items():
     try:
         with open(os.path.join(BASE_DIR, filename), "rb") as f:
-            MODELS[code] = pick_model(pickle.load(f))
+            bundle = ModelUnpickler(f).load()
+            MODELS[code] = pick_model(bundle)
+            if isinstance(bundle, dict) and bundle.get("input_features"):
+                MODEL_FEATURES[code] = bundle["input_features"]
     except Exception as e:
         LOAD_ERRORS[code] = f"Failed to load {filename}: {e}"
 
@@ -65,6 +215,11 @@ def predict_bdv(model, temp, moist):
     feats = {"temp": temp, "moisture": moist, "interaction": temp * moist}
 
     names = getattr(model, "feature_names_in_", None)
+    if names is None:
+        for code, loaded in MODELS.items():
+            if loaded is model and code in MODEL_FEATURES:
+                names = MODEL_FEATURES[code]
+                break
     if names is not None:
         cols = [str(c) for c in names]
     else:
