@@ -1,9 +1,12 @@
 import os
 import pickle
 import math
+from io import BytesIO
+from datetime import datetime, timezone
+from openpyxl import Workbook, load_workbook
 
 import pandas as pd
-from flask import Flask, render_template_string, request, jsonify
+from flask import Flask, render_template_string, request, jsonify, send_file
 
 import numpy as np
 from sklearn.base import BaseEstimator, RegressorMixin
@@ -282,7 +285,7 @@ HTML_PAGE = """<!DOCTYPE html>
 .status.good{--led:#22c55e;color:#14532d;background:#e5f5e9}.status.fair{--led:#eab308;color:#854d0e;background:#fff3cf}.status.poor{--led:#ef4444;color:#991b1b;background:#fde8e7}
 .status-led{flex:0 0 28px;width:28px;height:28px;border-radius:50%;background:var(--led);border:2px solid rgba(0,0,0,.12);box-shadow:0 0 12px var(--led),inset 0 3px 5px rgba(255,255,255,.6)}
 .status-caption{font-size:12px;font-weight:700;letter-spacing:1.2px;margin-bottom:5px}#statusText{display:block;font-size:clamp(18px,2.5vw,28px);font-weight:900;line-height:1.2;overflow-wrap:anywhere}.status.poor .status-led{animation:alarm-pulse 1.3s ease-in-out infinite}@keyframes alarm-pulse{50%{box-shadow:0 0 24px 7px var(--led);opacity:.65}}@media(prefers-reduced-motion:reduce){.status.poor .status-led{animation:none}}
-</style></head><body><main><h1>BDV Estimation App</h1><p class="sub">Transformer oil prediction simulation</p><div class="layout"><aside class="panel"><h2>Simulation input</h2><form id="form"><label for="oil">Oil type</label><select id="oil" name="oil">{% for code,label in oils %}<option value="{{code}}">{{label}}</option>{% endfor %}</select><label for="temperature">Temperature (°C)</label><input id="temperature" name="temperature" type="number" step="any" required><label for="moisture">Water content (ppm)</label><input id="moisture" name="moisture" type="number" min="0" step="any" required><label for="actual">Actual BDV (kV, optional)</label><input id="actual" name="actual" type="number" min="0" step="any"><button id="calculate">Calculate BDV</button></form><p id="message" role="alert"></p><hr><h2>Oil-specific thresholds</h2><label for="mt">Maximum water content (ppm)</label><input id="mt" type="number" min="0" step="any" readonly><label for="bt">Minimum BDV (kV)</label><input id="bt" type="number" min="0" step="any" readonly><small>Limits automatically follow the selected oil type. User-defined simulation criteria.</small><button class="secondary" id="reset">Reset history</button></aside><section><div id="status" class="status" role="status" aria-live="polite"><span class="status-led" aria-hidden="true"></span><div><div class="status-caption">TRANSFORMER CONDITION</div><strong id="statusText">NO READINGS YET</strong></div></div><div class="metrics"><div class="metric">Temperature<span class="value" id="vtemp">—</span><small>°C</small></div><div class="metric">Water content<span class="value" id="vmoist">—</span><small>ppm</small><span id="waterStatus" class="condition">—</span></div><div class="metric">BDV prediction<span class="value" id="vbdv">—</span><small>kV</small><span id="bdvStatus" class="condition">—</span></div><div class="metric">Absolute error<span class="value" id="verror">—</span><small>%</small></div></div><div class="panel chart"><h2>BDV &amp; Water Content</h2><div class="legend"><span style="color:#1675c1">● Water Content (ppm)</span><span style="color:#16804a">● BDV (kV)</span><span style="color:#1675c1">┄ Water content max</span><span style="color:#16804a">┄ BDV min</span></div><svg id="monitor" viewBox="0 0 840 330" role="img" aria-label="Monitoring chart"></svg><small>Left Y axis: Water Content (ppm). Right Y axis: BDV (kV). X axis: simulation reading number.</small></div><div class="panel chart"><h2>Prediction error (%)</h2><svg id="errors" viewBox="0 0 840 260" role="img" aria-label="Absolute percentage error chart"></svg><small>Only readings with actual BDV greater than zero have an error value.</small></div></section></div></main>
+</style></head><body><main><h1>BDV Estimation App</h1><p class="sub">Transformer oil prediction simulation</p><div class="layout"><aside class="panel"><h2>Simulation input</h2><form id="form"><label for="oil">Oil type</label><select id="oil" name="oil">{% for code,label in oils %}<option value="{{code}}">{{label}}</option>{% endfor %}</select><label for="temperature">Temperature (°C)</label><input id="temperature" name="temperature" type="number" step="any" required><label for="moisture">Water content (ppm)</label><input id="moisture" name="moisture" type="number" min="0" step="any" required><label for="actual">Actual BDV (kV, optional)</label><input id="actual" name="actual" type="number" min="0" step="any"><button id="calculate">Calculate BDV</button></form><p id="message" role="alert"></p><hr><h2>Oil-specific thresholds</h2><label for="mt">Maximum water content (ppm)</label><input id="mt" type="number" min="0" step="any" readonly><label for="bt">Minimum BDV (kV)</label><input id="bt" type="number" min="0" step="any" readonly><small>Limits automatically follow the selected oil type. User-defined simulation criteria.</small><button type="button" id="export">Export Data (.xlsx)</button><button type="button" id="import">Import Data (.xlsx)</button><input type="file" id="excelFile" accept=".xlsx" hidden style="display:none"><button class="secondary" id="reset">Reset history</button></aside><section><div id="status" class="status" role="status" aria-live="polite"><span class="status-led" aria-hidden="true"></span><div><div class="status-caption">TRANSFORMER CONDITION</div><strong id="statusText">NO READINGS YET</strong></div></div><div class="metrics"><div class="metric">Temperature<span class="value" id="vtemp">—</span><small>°C</small></div><div class="metric">Water content<span class="value" id="vmoist">—</span><small>ppm</small><span id="waterStatus" class="condition">—</span></div><div class="metric">BDV prediction<span class="value" id="vbdv">—</span><small>kV</small><span id="bdvStatus" class="condition">—</span></div><div class="metric">Absolute error<span class="value" id="verror">—</span><small>%</small></div></div><div class="panel chart"><h2>BDV &amp; Water Content</h2><div class="legend"><span style="color:#1675c1">● Water Content (ppm)</span><span style="color:#16804a">● BDV (kV)</span><span style="color:#1675c1">┄ Water content max</span><span style="color:#16804a">┄ BDV min</span></div><svg id="monitor" viewBox="0 0 840 330" role="img" aria-label="Monitoring chart"></svg><small>Left Y axis: Water Content (ppm). Right Y axis: BDV (kV). X axis: simulation reading number.</small></div><div class="panel chart"><h2>Prediction error (%)</h2><svg id="errors" viewBox="0 0 840 260" role="img" aria-label="Absolute percentage error chart"></svg><small>Only readings with actual BDV greater than zero have an error value.</small></div></section></div></main>
 <script>
 const $=id=>document.getElementById(id), histories={mo:[],neo:[],seo:[]}, limits={{ limits | tojson }};
 const colors={temp:'#d97706',moist:'#1675c1',bdv:'#16804a',error:'#a42620'};
@@ -291,7 +294,7 @@ function node(svg,tag,attrs,text){const n=document.createElementNS(ns,tag);Objec
 function limit(id){const v=$(id).value;return v!==''&&$(id).validity.valid&&Number.isFinite(Number(v))?Number(v):null;}
 function plot(svg,rows,series,H){svg.replaceChildren();const L=112,R=758,T=25,B=H-42;const x=i=>rows.length<=1?(L+R)/2:L+i*(R-L)/(rows.length-1);const line=(x1,y1,x2,y2,c,dash)=>node(svg,'line',{x1,y1,x2,y2,stroke:c,...(dash?{'stroke-dasharray':'6 5'}:{})});const txt=(x,y,t,c='#61717e',anchor='middle')=>node(svg,'text',{x,y,fill:c,'font-size':11,'text-anchor':anchor},t);for(let j=0;j<=5;j++){const y=B-j*(B-T)/5;line(L,y,R,y,'#e1e7ec');}line(L,B,R,B,'#aab8c3');series.forEach((s,k)=>{const vals=rows.map(r=>r[s.key]).filter(Number.isFinite);for(const v of [s.threshold])if(Number.isFinite(v))vals.push(v);let lo=Math.min(0,...vals),hi=Math.max(1,...vals);const y=v=>B-(v-lo)/(hi-lo)*(B-T);const ax=series.length===1?L:k===0?L:k===1?R:52;line(ax,T,ax,B,s.color);for(let j=0;j<=5;j++){const v=lo+j*(hi-lo)/5;txt(ax+(k===1?7:-7),y(v)+4,Number(v.toPrecision(3)),s.color,k===1?'start':'end');}txt(ax,T-10,s.unit,s.color);if(Number.isFinite(s.threshold)){line(L,y(s.threshold),R,y(s.threshold),s.color,true);txt(k===0?L+8:R-8,Math.max(T+12,y(s.threshold)-6),k===0?`Water max: ${s.threshold} ${s.unit}`:`BDV min: ${s.threshold} ${s.unit}`,s.color,k===0?'start':'end');}let prev=null;rows.forEach((r,i)=>{const v=r[s.key];if(!Number.isFinite(v)){prev=null;return;}const p=[x(i),y(v)];if(prev)line(...prev,...p,s.color);const dot=node(svg,'circle',{cx:p[0],cy:p[1],r:3,fill:s.color});node(dot,'title',{},`${s.key}: ${v.toFixed(2)} ${s.unit}`);prev=p;});});const stride=Math.max(1,Math.ceil(rows.length/10));rows.forEach((r,i)=>{if(i%stride===0||i===rows.length-1)txt(x(i),B+18,r.n);});txt((L+R)/2,H-5,'Reading number');if(!rows.length||!series.some(s=>rows.some(r=>Number.isFinite(r[s.key]))))txt((L+R)/2,(T+B)/2,'No data available');}
 function render(){
- const oil=$('oil').value,rows=histories[oil],r=rows.at(-1),lim=limits[oil];
+ const oil=$('oil').value,rows=histories[oil].slice(-200),r=rows.at(-1),lim=limits[oil];
  $('mt').value=lim.water_max; $('bt').value=lim.bdv_min;
  for(const [id,key] of [['vtemp','temp'],['vmoist','moist'],['vbdv','bdv'],['verror','error']])$(id).textContent=r&&Number.isFinite(r[key])?r[key].toFixed(2):'—';
  for(const [id,key] of [['waterStatus','water_status'],['bdvStatus','bdv_status']]){const v=r?.[key];$(id).textContent=v||'—';$(id).className='condition '+(v||'').toLowerCase();}
@@ -300,8 +303,13 @@ function render(){
  plot($('monitor'),rows,[{key:'moist',unit:'ppm',color:colors.moist,threshold:lim.water_max},{key:'bdv',unit:'kV',color:colors.bdv,threshold:lim.bdv_min}],330);
  plot($('errors'),rows,[{key:'error',unit:'%',color:colors.error}],260);
 }
-$('form').addEventListener('submit',async e=>{e.preventDefault();const data=new FormData(e.target),oil=data.get('oil');$('calculate').disabled=true;$('message').textContent='';try{const response=await fetch('/api/predict',{method:'POST',body:data});const r=await response.json();if(!response.ok)throw Error(r.error);const rows=histories[oil];r.n=(rows.at(-1)?.n||0)+1;rows.push(r);if(rows.length>200)rows.shift();render();}catch(err){$('message').textContent=err.message;}finally{$('calculate').disabled=false;}});
-$('oil').addEventListener('change',()=>{$('message').textContent='';render();});$('reset').addEventListener('click',()=>{histories[$('oil').value]=[];render();});render();
+function setHistoryBusy(busy){for(const id of ['calculate','export','import','reset'])$(id).disabled=busy;}
+$('form').addEventListener('submit',async e=>{e.preventDefault();const data=new FormData(e.target),oil=data.get('oil');setHistoryBusy(true);$('message').textContent='';try{const response=await fetch('/api/predict',{method:'POST',body:data});const r=await response.json();if(!response.ok)throw Error(r.error);const rows=histories[oil];r.n=(rows.at(-1)?.n||0)+1;r.timestamp=new Date().toISOString();rows.push(r);render();}catch(err){$('message').textContent=err.message;}finally{setHistoryBusy(false);}});
+$('oil').addEventListener('change',()=>{$('message').textContent='';render();});$('reset').addEventListener('click',()=>{if(confirm('Clear history for selected oil?')){histories[$('oil').value]=[];render();}});render();
+
+$('export').addEventListener('click',async()=>{setHistoryBusy(true);try{const res=await fetch('/api/history/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(histories)});if(!res.ok)throw Error((await res.json()).error);const url=URL.createObjectURL(await res.blob());const a=document.createElement('a');a.href=url;a.download='BDV_History_'+new Date().toISOString().slice(0,10)+'.xlsx';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){$('message').textContent=e.message;}finally{setHistoryBusy(false);}});
+$('import').addEventListener('click',()=>$('excelFile').click());
+$('excelFile').addEventListener('change',async()=>{const f=$('excelFile').files[0];if(!f)return;try{if(!confirm('Replace all current histories with this Excel file?'))return;const data=new FormData();data.append('file',f);setHistoryBusy(true);const res=await fetch('/api/history/import',{method:'POST',body:data});const result=await res.json();if(!res.ok)throw Error(result.error);for(const k of Object.keys(histories))histories[k]=result[k];$('message').textContent='';render();}catch(e){$('message').textContent=e.message;}finally{$('excelFile').value='';setHistoryBusy(false);}});
 </script></body></html>"""
 
 @app.get('/')
@@ -334,6 +342,79 @@ def api_predict():
         return jsonify(temp=temp, moist=moist, bdv=bdv, actual=actual, error=error, **assess(oil, moist, bdv))
     except Exception as e:
         return jsonify(error=f'Prediction failed: {e}'), 500
+
+
+HISTORY_COLUMNS = ('n','timestamp','temp','moist','bdv','actual','error','water_status','bdv_status','overall','maintenance')
+HISTORY_HEADERS = ('Reading number','Timestamp (UTC)','Temperature (°C)','Water content (ppm)','Predicted BDV (kV)','Actual BDV (kV)','Error (%)','Water status','BDV status','Transformer status','Maintenance')
+
+def normalize_history(oil, rows):
+    if not isinstance(rows, list):
+        raise ValueError('Invalid history')
+    result = []
+    for i, row in enumerate(rows, 1):
+        r = {'n': i}
+        for key in ('temp','moist','bdv','actual','error'):
+            value = row.get(key)
+            if value is None and key in ('actual','error'):
+                r[key] = None
+                continue
+            if isinstance(value, bool):
+                raise ValueError('Invalid numeric value')
+            value = float(value)
+            if not math.isfinite(value) or (key in ('moist','actual','error') and value < 0):
+                raise ValueError('Invalid numeric value')
+            r[key] = value
+        stamp = row.get('timestamp')
+        if stamp:
+            dt = datetime.fromisoformat(str(stamp).replace('Z','+00:00'))
+            if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+            r['timestamp'] = dt.astimezone(timezone.utc).isoformat()
+        else:
+            r['timestamp'] = None
+        r.update(assess(oil, r['moist'], r['bdv']))
+        result.append(r)
+    return result
+
+@app.post('/api/history/export')
+def export_history():
+    try:
+        data = request.get_json()
+        wb = Workbook()
+        wb.remove(wb.active)
+        for oil, (label, _) in OILS.items():
+            ws = wb.create_sheet(label)
+            ws.append(HISTORY_HEADERS)
+            for row in normalize_history(oil, data[oil]):
+                ws.append([row[k] for k in HISTORY_COLUMNS])
+            ws.freeze_panes = 'A2'
+            ws.auto_filter.ref = ws.dimensions
+            for col in ws.columns:
+                ws.column_dimensions[col[0].column_letter].width = max(16, min(32, len(str(col[0].value))+3))
+        buf = BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        return send_file(buf, as_attachment=True, download_name='BDV_History.xlsx', mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    except Exception as e:
+        return jsonify(error=f'Export failed: {e}'), 400
+
+@app.post('/api/history/import')
+def import_history():
+    wb = None
+    try:
+        f = request.files['file']
+        raw = f.read(4*1024*1024+1)
+        if len(raw)>4*1024*1024: raise ValueError('Excel file exceeds 4 MB')
+        wb = load_workbook(BytesIO(raw), read_only=True, data_only=True)
+        result = {}
+        for oil, (label, _) in OILS.items():
+            rows = wb[label].iter_rows(values_only=True)
+            if tuple(next(rows)) != HISTORY_HEADERS: raise ValueError(f'Invalid columns: {label}')
+            result[oil] = normalize_history(oil, [dict(zip(HISTORY_COLUMNS, row)) for row in rows if any(v is not None for v in row)])
+        return jsonify(result)
+    except Exception as e:
+        return jsonify(error=f'Import failed: {e}'), 400
+    finally:
+        if wb is not None: wb.close()
 
 if __name__ == "__main__":
     for msg in LOAD_ERRORS.values():
