@@ -324,7 +324,8 @@ $('excelFile').addEventListener('change',async()=>{const f=$('excelFile').files[
 
 @app.get('/')
 def index():
-    return render_template_string(HTML_PAGE, oils=[(c,l) for c,(l,_) in OILS.items()], limits=LIMITS)
+    # return render_template_string(HTML_PAGE, oils=[(c,l) for c,(l,_) in OILS.items()], limits=LIMITS)
+    return render_template_string(HTML_PAGE, oils=[(c,l) for c,(l,_) in OILS.items() if c != "seo"], limits=LIMITS)
 
 @app.post('/api/predict')
 def api_predict():
