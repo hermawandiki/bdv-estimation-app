@@ -157,33 +157,54 @@ class ModelUnpickler(pickle.Unpickler):
 class NumpyDNNRegressor:
     def __init__(self, filename):
         with np.load(filename, allow_pickle=False) as z:
-            if str(z['architecture'].item()) != 'dnn':
-                raise ValueError('Only DNN supported by this loader')
-            self.x_mean = z['x_mean']
-            self.x_scale = z['x_scale']
+            self.architecture = str(z['architecture'].item()).lower()
+            if self.architecture not in ('dnn', 'cfnn'):
+                raise ValueError(f'Unsupported architecture: {self.architecture}')
+            self.x_mean = z['x_mean'].ravel()
+            self.x_scale = z['x_scale'].ravel()
             self.y_mean = z['y_mean']
             self.y_scale = z['y_scale']
-            self.feature_names_in_ = np.array(['temp', 'moisture'])
-            self.n_features_in_ = 2
+            self.n_features_in_ = len(self.x_mean)
+            if self.n_features_in_ not in (2, 3):
+                raise ValueError('Expected 2 or 3 input features')
+            self.feature_names_in_ = np.array(['temp', 'moisture', 'interaction'][:self.n_features_in_])
+            if 'input_features' in z:
+                self.feature_names_in_ = z['input_features'].astype(str).ravel()
             self.layers = [(z[f'W_{i}'], z[f'b_{i}'], str(z[f'activation_{i}'].item()))
                            for i in range(int(z['n_layers'].item()))]
             self.negative_slope = float(z['negative_slope'].item()) if 'negative_slope' in z else 0.2
-        if self.x_mean.shape != (2,) or self.x_scale.shape != (2,) or self.layers[0][0].shape[0] != 2:
-            raise ValueError('Unexpected NEO input dimensions')
+        if self.x_scale.shape != self.x_mean.shape or np.any(self.x_scale == 0) or len(self.feature_names_in_) != self.n_features_in_:
+            raise ValueError('Invalid input metadata')
+        if not self.layers or (self.architecture == 'cfnn' and len(self.layers) != 4):
+            raise ValueError('Unexpected layer count')
+        width = self.n_features_in_
+        for i, (w, b, activation) in enumerate(self.layers):
+            if w.ndim != 2 or w.shape[0] != width or b.shape != (w.shape[1],):
+                raise ValueError(f'Invalid dimensions at layer {i}')
+            if activation not in ('linear', 'leaky_relu'):
+                raise ValueError(f'Unsupported activation: {activation}')
+            width = width + w.shape[1] if self.architecture == 'cfnn' and i < 2 else w.shape[1]
+        if width != 1:
+            raise ValueError('Expected one output')
+
+    def _dense(self, x, i):
+        w, b, activation = self.layers[i]
+        x = x @ w + b
+        if activation == 'leaky_relu':
+            x = np.where(x >= 0, x, x * self.negative_slope)
+        return x
 
     def predict(self, X):
-        x = np.asarray(X, dtype=np.float32).copy()
-        x -= self.x_mean
-        x /= self.x_scale
-        for w, b, activation in self.layers:
-            x = x @ w + b
-            if activation == 'leaky_relu':
-                x = np.where(x >= 0, x, x * self.negative_slope)
-            elif activation != 'linear':
-                raise ValueError(f'Unsupported activation: {activation}')
-        x *= self.y_scale
-        x += self.y_mean
-        return x.ravel()
+        x = (np.asarray(X, dtype=np.float32) - self.x_mean) / self.x_scale
+        if self.architecture == 'cfnn':
+            h1 = self._dense(x, 0)
+            h2 = self._dense(np.concatenate([x, h1], axis=1), 1)
+            h3 = self._dense(np.concatenate([x, h1, h2], axis=1), 2)
+            x = self._dense(h3, 3)
+        else:
+            for i in range(len(self.layers)):
+                x = self._dense(x, i)
+        return (x * self.y_scale + self.y_mean).ravel()
 
 
 app = Flask(__name__)
@@ -192,9 +213,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # kode -> (nama tampilan, file model)
 OILS = {
-    "mo": ("Mineral Oil", "model_mo.pkl"),
-    "neo": ("Natural Ester Oil", "model_neo.npz"),
-    "seo": ("Synthetic Ester Oil", "model_seo.pkl"),
+    "mo": ("Mineral Oil", "model_mo"),
+    "neo": ("Natural Ester Oil", "model_neo"),
+    "seo": ("Synthetic Ester Oil", "model_seo"),
 }
 
 
@@ -235,18 +256,39 @@ def pick_model(obj):
 MODEL_FEATURES = {}
 MODELS = {}
 LOAD_ERRORS = {}
-for code, (label, filename) in OILS.items():
-    try:
-        if filename.endswith('.npz'):
-            MODELS[code] = NumpyDNNRegressor(os.path.join(BASE_DIR, filename))
+MODEL_FILES = {}
+
+for code, (label, basename) in OILS.items():
+    errors = []
+    for ext in (".pkl", ".npz"):
+        filename = basename + ext
+        path = os.path.join(BASE_DIR, filename)
+        if not os.path.isfile(path):
+            errors.append(f"{filename}: file not found")
             continue
-        with open(os.path.join(BASE_DIR, filename), "rb") as f:
-            bundle = ModelUnpickler(f).load()
-            MODELS[code] = pick_model(bundle)
-            if isinstance(bundle, dict) and bundle.get("input_features"):
-                MODEL_FEATURES[code] = bundle["input_features"]
-    except Exception as e:
-        LOAD_ERRORS[code] = f"Failed to load {filename}: {e}"
+        try:
+            features = None
+            if ext == ".npz":
+                model = NumpyDNNRegressor(path)
+            else:
+                with open(path, "rb") as f:
+                    bundle = ModelUnpickler(f).load()
+                model = pick_model(bundle)
+                if isinstance(bundle, dict):
+                    features = bundle.get("input_features")
+            MODELS[code] = model
+            if features is not None and len(features):
+                MODEL_FEATURES[code] = features
+            MODEL_FILES[code] = filename
+            print(f"[OK] {label}: {filename}")
+            break
+        except Exception as e:
+            MODELS.pop(code, None)
+            MODEL_FEATURES.pop(code, None)
+            errors.append(f"{filename}: {e}")
+            print(f"[WARNING] {filename}: {e}")
+    else:
+        LOAD_ERRORS[code] = "; ".join(errors)
 
 
 def predict_bdv(model, temp, moist):
