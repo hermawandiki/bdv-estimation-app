@@ -170,6 +170,8 @@ class NumpyDNNRegressor:
             self.feature_names_in_ = np.array(['temp', 'moisture', 'interaction'][:self.n_features_in_])
             if 'input_features' in z:
                 self.feature_names_in_ = z['input_features'].astype(str).ravel()
+                if self.n_features_in_ == 2 and self.feature_names_in_.tolist() == ['temp', 'moisture', 'interaction']:
+                    self.feature_names_in_ = self.feature_names_in_[:2]
             self.layers = [(z[f'W_{i}'], z[f'b_{i}'], str(z[f'activation_{i}'].item()))
                            for i in range(int(z['n_layers'].item()))]
             self.negative_slope = float(z['negative_slope'].item()) if 'negative_slope' in z else 0.2
@@ -181,7 +183,7 @@ class NumpyDNNRegressor:
         for i, (w, b, activation) in enumerate(self.layers):
             if w.ndim != 2 or w.shape[0] != width or b.shape != (w.shape[1],):
                 raise ValueError(f'Invalid dimensions at layer {i}')
-            if activation not in ('linear', 'leaky_relu'):
+            if activation not in ('linear', 'leaky_relu', 'tanh', 'relu', 'sigmoid'):
                 raise ValueError(f'Unsupported activation: {activation}')
             width = width + w.shape[1] if self.architecture == 'cfnn' and i < 2 else w.shape[1]
         if width != 1:
@@ -192,6 +194,12 @@ class NumpyDNNRegressor:
         x = x @ w + b
         if activation == 'leaky_relu':
             x = np.where(x >= 0, x, x * self.negative_slope)
+        elif activation == 'tanh':
+            x = np.tanh(x)
+        elif activation == 'relu':
+            x = np.maximum(x, 0)
+        elif activation == 'sigmoid':
+            x = np.exp(-np.logaddexp(0, -x))
         return x
 
     def predict(self, X):
